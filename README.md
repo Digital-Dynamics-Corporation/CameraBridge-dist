@@ -13,10 +13,10 @@ cosign-signed agent binaries and installers published by its CI.
   systemd, or Windows 10/11 or Server. A laptop works if it never sleeps on mains power.
 - Outbound internet on port 443, and the clock set automatically.
 - Each camera's RTSP address, username and password.
-- Someone who can approve the enrollment: a person holding the **site enroller** role for your
-  organisation. It can be you. They approve from their own phone or computer.
+- Your CameraBridge administrator, who creates the site's Entra application from the certificate
+  you make on this machine and binds it to your site.
 
-Setting up a site takes three steps: install, enroll, check.
+Setting up a site takes three steps: install, sign the box in, check.
 
 ---
 
@@ -45,72 +45,48 @@ irm https://github.com/Digital-Dynamics-Corporation/CameraBridge-dist/releases/l
 ```
 
 The installer prints `Verified OK` and the version. It installs the `camerabridge-agent` service but
-does not start it; enrolling does that.
+does not start it; step 2 does that.
 
 ---
 
-## 2. Enroll
+## 2. Sign the box in
 
-Run one command on the machine. List each camera as `name=rtsp://username@address/path`. The name is
-a short lowercase label you choose (`front-door`, `gate`). **Leave the password out**: the agent asks
-for each one and keeps it only on this machine.
+The box signs in with its own Entra application. The private key is made on this machine and never
+leaves it; only the certificate is sent.
 
-**Linux:**
+1. Make the key and certificate (Linux; on Windows the same two files go under
+   `C:\ProgramData\CameraBridge\entra\current`):
 
-```sh
-sudo camerabridge-agent enroll --relay camerabridge-relay.vivekmalipatel.com \
-  --site-name "Warehouse 3" --location warehouse-3 \
-  --camera front-door=rtsp://admin@192.168.1.20:554/stream1 \
-  --camera gate=rtsp://admin@192.168.1.21:554/stream1
-```
-
-**Windows** (PowerShell as administrator):
-
-```powershell
-& "C:\Program Files\CameraBridge\camerabridge-agent.exe" enroll --relay camerabridge-relay.vivekmalipatel.com `
-  --site-name "Warehouse 3" --location warehouse-3 `
-  --camera front-door=rtsp://admin@192.168.1.20:554/stream1 `
-  --camera gate=rtsp://admin@192.168.1.21:554/stream1
-```
-
-`--location` is a short lowercase label for this place (letters, digits and hyphens), one per site.
-`--site-name` is how the site is shown.
-
-`--bandwidth-kbps` caps how much upload the agent uses. It defaults to 2600 kbps per camera, which
-fits a 1080p main stream. If your internet upload is smaller than that total, measure it (a browser
-speed test on the same network is enough) and set
-`--bandwidth-kbps` to the lower of `0.7 x your upload in kbps` and `2600 x number of cameras`. For
-example, 6 cameras on a 20 Mbps upload: `--bandwidth-kbps 14000`. A cap below the cameras' real
-bitrate drops video, so if the picture breaks up, raise the cap or switch the cameras to a lower
-bitrate.
-
-Then:
-
-1. The agent asks for each camera's password. Nothing is shown as you type.
-2. It prints a link, a code, and a summary of this machine:
-
-   ```
-   To approve this enrollment, open https://sso.vivekmalipatel.com/device and enter  ABCD-EFGH
-   Approve it only if you are enrolling this box yourself, right now:
-     host   warehouse-pc
-     key    N9SNi6FZ...
-     site   "Warehouse 3" at warehouse-3
+   ```sh
+   sudo install -d -o camerabridge -g camerabridge -m 0700 /var/lib/camerabridge/entra /var/lib/camerabridge/entra/first
+   sudo -u camerabridge openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
+     -subj "/CN=camerabridge-site" \
+     -keyout /var/lib/camerabridge/entra/first/tls.key -out /var/lib/camerabridge/entra/first/tls.crt
+   sudo -u camerabridge ln -sfn first /var/lib/camerabridge/entra/current
    ```
 
-3. The approver opens the link, enters the code, signs in and approves. **Only approve a code you
-   can see on this machine's screen right now.** Never approve a code someone sends you.
-   The code expires after 5 minutes; if it does, run the command again.
-4. The agent finishes by itself: it registers this machine as its own identity, writes its
-   settings, and starts the service. It prints `enrolled site ...`.
+2. Send `tls.crt` (never `tls.key`) to your CameraBridge administrator. They create the site's
+   application, bind it to your site and send back the settings for `/etc/camerabridge/agent.env`
+   (Windows: `C:\ProgramData\CameraBridge\agent.env`), with each camera as
+   `name=rtsp://username:password@address/path`.
 
-The approver's sign-in is used once and never stored on this machine. The machine's private key is
-created here and never leaves it.
+3. Check the settings, then start the service:
+
+   ```sh
+   sudo camerabridge-agent entra-check -env /etc/camerabridge/agent.env -gateway https://camerabridge-relay-entra.ddycorp.com
+   sudo systemctl enable --now camerabridge-agent
+   ```
+
+   On Windows: `& "C:\Program Files\CameraBridge\camerabridge-agent.exe" entra-check -env C:\ProgramData\CameraBridge\agent.env -gateway https://camerabridge-relay-entra.ddycorp.com`,
+   then `Start-Service camerabridge-agent`.
+
+`entra-check` prints `gateway token: ok`, `relay token: ok` and `gateway self-read: ok` and changes
+nothing. Exit 78 names what to fix.
 
 ### Replacing the machine at an existing site
 
-Enroll the new machine with `--rebind <site-id>` instead of `--site-name` and `--location`. The
-approver needs the **site rebinder** role. The old machine stops working the moment the new one is
-enrolled.
+Do step 2 on the new machine. Your administrator binds the new certificate's application to the
+same site; the old machine stops working the moment the new one is bound.
 
 ---
 
@@ -146,22 +122,14 @@ the problem clears. A crash restarts the service after 10 seconds, at most five 
 
 | You see | Do this |
 |---|---|
-| `run enroll as root` / `run enroll from an elevated PowerShell` | Use `sudo` on Linux, or PowerShell opened with **Run as administrator** on Windows. |
-| `... not installed; run install.sh first` (or `install.ps1`) | Run step 1, then enroll again. |
-| `never put a camera password on the command line` | Remove `:password` from the `--camera` address; the agent asks for it. |
-| The approver sees "the user is required to have at least one grant" | They do not hold a CameraBridge role yet. Ask your CameraBridge administrator. |
-| `does not hold the site-enroller role` | Same: the approver needs the site enroller role. |
-| `the approval is too old` or the code expired | Run enroll again and approve within 5 minutes. |
-| `429` / `wait a minute` | Too many attempts from your network. Wait a minute, then run enroll again. |
-| `the approval is dated in the future; check this box's clock` | Turn on automatic time on this machine. |
+| `... not installed; run install.sh first` (or `install.ps1`) | Run step 1, then step 2 again. |
 | `CLOCK SKEW: this box's clock is ... the issuer's` | Turn on automatic time (`timedatectl set-ntp true` on Linux). The agent recovers by itself once the clock is right. |
-| `retrying in ...` with `503`, `no such host` or `connection refused` | The identity provider, DNS or the network is down. Nothing to do on this machine; the agent recovers by itself. |
-| `500 server_error: Errors.Internal` that never clears | Either a long identity provider outage, or this site's key was deleted. Ask your CameraBridge administrator to check the site. |
-| The service is stopped with exit code 78 | The site was revoked (`Errors.User.NotActive`) or its settings are wrong; the log line before the exit says which. |
-| `location ... already has a site` | That location is enrolled. To replace its machine, use `--rebind <site-id>`. |
+| `retrying in ...` with `503`, `no such host` or `connection refused` | Entra, DNS or the network is down. Nothing to do on this machine; the agent recovers by itself. |
+| `... is no longer read` | The settings file still has a retired setting; delete that line. |
+| The service is stopped with exit code 78 | The site was revoked, its certificate is unknown to Entra, or its settings are wrong; the log line before the exit says which. |
 | Windows SmartScreen warns about the exe | It is not Authenticode-signed yet; the installer verified the signature and checksum before clearing the warning. |
 
-To see every option: `camerabridge-agent enroll -h`.
+To check a settings file: `camerabridge-agent entra-check -h`.
 
 ---
 
